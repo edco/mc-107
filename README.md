@@ -33,6 +33,8 @@ Clean-room distribution of MC-107 for the Roland MC-101 (v1.82), powered by the 
 3. Flash `RPG69_C0A_up.bin` once (hold `[SHIFT]` at power-on), leaving `RPG69_C1A` stock.
 4. Delete `RPG69_C0A_up.bin` from the SD card root, then power on normally to boot MC-107 (or hold `[MULTI FX]` at power-on for USB Mass Storage mode).
 
+> **USB Vendor Driver (Windows & macOS):** For multichannel USB audio (`Vendor` mode), install the **Roland MC-707 driver** instead of the MC-101 driver. MC-107 uses the MC-707 USB Vendor Product ID (`0x0229`) to expose 20-channel audio output and 6-channel audio input.
+
 ---
 
 ## Implemented Features
