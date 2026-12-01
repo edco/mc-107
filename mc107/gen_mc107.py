@@ -962,6 +962,136 @@ tramp_nav_led_override:
     assert len(nav_tramp_code) <= nav_tramp_max, f"NAV-LED-TRAMP ({len(nav_tramp_code)}B) exceeds {nav_tramp_max}B"
     print(f"[+] Button Nav LED trampoline @0x{nav_tramp_va:08X}: {len(nav_tramp_raw)}/{nav_tramp_max} B")
 
+    # 3b. Drum Pad Layer (DrumInst / PCMRInst) SysEx Read/Write Support in SDRAM0_FREE
+    #      0x60FC3400..0x60FC3DFF (2,560 B) : SYSEX-DRUM-CODE (compiled drum_sysex.c)
+    #      0x60FC3E00..0x60FC3FFF (  512 B) : SYSEX-DRUM-TRAMP (4 ITCM-to-SDRAM trampolines)
+    #      0x60FC4000..0x60FC40FF (  256 B) : SYSEX-DRUM-RAM (.bss, g_synth_entry)
+    sysex_code_va, sysex_code_max = 0x60FC3400, 0x0A00
+    sysex_tramp_va, sysex_tramp_max = 0x60FC3E00, 0x0200
+    sysex_ram_va, sysex_ram_max = 0x60FC4000, 0x0100
+    sysex_c_path = MC107_DIR / "src/drum_sysex.c"
+    sysex_code_blob, sysex_syms = compile_single_cave_c(
+        sysex_c_path, sysex_code_va, sysex_code_max, sysex_ram_va, sysex_ram_max, ".sysex_state"
+    )
+    for req_sym in ("drum_sysex_addr_from_idx", "drum_sysex_lookup_group", "drum_sysex_lookup_addr"):
+        assert req_sym in sysex_syms, f"Missing symbol {req_sym} in drum_sysex.c"
+    print(
+        f"[+] DrumInst SysEx C module @0x{sysex_code_va:08X}: {len(sysex_code_blob)}/{sysex_code_max} B "
+        f"(lkgrp=0x{sysex_syms['drum_sysex_lookup_group']:08X}, "
+        f"lkadr=0x{sysex_syms['drum_sysex_lookup_addr']:08X}, "
+        f"addr=0x{sysex_syms['drum_sysex_addr_from_idx']:08X})"
+    )
+
+    sysex_tramp_asm = """
+    .balign 2
+    .thumb_func
+    .global tramp_sysex_lookup_group
+tramp_sysex_lookup_group:
+    @ Hooked at ITCM 0x01015884 (file 0x60328020, 10B displaced)
+    @ Args: r0=this, r1=grp, r2=s1, r3=s2, [sp,#0]=out_idx
+    push    {r0-r3, r4, lr}
+    mov     r0, r1
+    mov     r1, r2
+    mov     r2, r3
+    ldr     r3, [sp, #24]
+    bl      drum_sysex_lookup_group
+    cbz     r0, .Llg_stock
+    add     sp, #16
+    pop     {r4, pc}
+.Llg_stock:
+    pop     {r0-r3, r4, lr}
+    push.w  {r4-r10}
+    ldr     r5, [r0, #0x10]
+    ldr.w   r9, [sp, #0x1c]
+    movw    ip, #0x588f
+    movt    ip, #0x0101
+    bx      ip
+
+    .balign 2
+    .thumb_func
+    .global tramp_sysex_clamp_range
+tramp_sysex_clamp_range:
+    @ Hooked at ITCM 0x010158E2 (file 0x6032807E, 10B displaced)
+    @ Args: r0=this, r1=grp, r2=&pid_s, r3=&pid_e, [sp,#0]=map_idx
+    push.w  {r4-r9}
+    ldr.w   ip, [sp, #0x18]
+    tst     ip, #0x80000000
+    beq     .Lcr_stock
+    ubfx    r4, ip, #24, #2
+    adr     r5, .Lcr_sizes
+    ldrh    r5, [r5, r4, lsl #1]
+    movw    ip, #0x58fb
+    movt    ip, #0x0101
+    bx      ip
+.Lcr_stock:
+    ldr     r4, [r0, #0xc]
+    movw    r5, #0x58ed
+    movt    r5, #0x0101
+    bx      r5
+    .balign 4
+.Lcr_sizes:
+    .hword  0x00BB, 0x002D, 0x002C, 0x0020
+
+    .balign 2
+    .thumb_func
+    .global tramp_sysex_get_addr
+tramp_sysex_get_addr:
+    @ Hooked at ITCM 0x01015976 (file 0x60328112, 10B displaced)
+    @ Args: r0=this, r1=grp, r2=s1, r3=s2, [sp,#0]=pid, [sp,#4]=map_idx, [sp,#8]=&out_addr
+    push    {r4, r5, r6}
+    ldrd    r3, r2, [sp, #0xc]
+    tst     r2, #0x80000000
+    beq     .Lga_stock
+    push    {r0, r1, r3, r4, lr}
+    mov     r0, r2
+    bl      drum_sysex_addr_from_idx
+    mov     r2, r0
+    pop     {r0, r1, r3, r4, lr}
+    movs    r4, #0xc
+    movw    ip, #0x598b
+    movt    ip, #0x0101
+    bx      ip
+.Lga_stock:
+    ldr.w   ip, [r0, #0xc]
+    movw    r4, #0x5981
+    movt    r4, #0x0101
+    bx      r4
+
+    .balign 2
+    .thumb_func
+    .global tramp_sysex_lookup_addr
+tramp_sysex_lookup_addr:
+    @ Hooked at ITCM 0x01015F14 (file 0x603286B0, 12B displaced)
+    @ Args: r0=this, r1=p_addr, r2=p_len, r3=p_data, [sp,#0]=p_out_entry, [sp,#4]=p_out_pid
+    push    {r0-r3, r4, lr}
+    ldrd    r4, ip, [sp, #24]
+    push    {r4, ip}
+    bl      drum_sysex_lookup_addr
+    add     sp, #8
+    cmp     r0, #0
+    blt     .Lla_stock
+    add     sp, #16
+    pop     {r4, pc}
+.Lla_stock:
+    pop     {r0-r3, r4, lr}
+    push.w  {r4-r11, lr}
+    ldr.w   sl, [r0, #0x10]
+    ldrd    fp, r8, [sp, #0x24]
+    movw    ip, #0x5f21
+    movt    ip, #0x0101
+    bx      ip
+"""
+    sysex_tramp_raw, sysex_tramp_syms = assemble_thumb(sysex_tramp_va, sysex_tramp_asm, sysex_syms)
+    sysex_tramp_code = pad_nops(sysex_tramp_raw, (len(sysex_tramp_raw) + 3) & ~3)
+    assert len(sysex_tramp_code) <= sysex_tramp_max, f"SYSEX-DRUM-TRAMP ({len(sysex_tramp_code)}B) exceeds {sysex_tramp_max}B"
+    print(f"[+] DrumInst SysEx trampolines @0x{sysex_tramp_va:08X}: {len(sysex_tramp_raw)}/{sysex_tramp_max} B")
+
+    def itcm_jump_hex(exec_va: int, target_va: int, length: int) -> str:
+        t = target_va | 1
+        body = f"movw ip, #0x{t & 0xFFFF:04x}\nmovt ip, #0x{(t >> 16) & 0xFFFF:04x}\nbx ip\n"
+        raw, _ = assemble_thumb(exec_va, body)
+        return pad_nops(raw, length).hex()
+
     all_ext = {
         **sdram_ext,
         **itcm_ext,
@@ -969,6 +1099,8 @@ tramp_nav_led_override:
         **itcm_syms,
         **nav_syms,
         **nav_tramp_syms,
+        **sysex_syms,
+        **sysex_tramp_syms,
         "target_exit": 0x6005B450,
         # Fall-through targets inside UpdateFaderRgbLeds for the banked loop sites.
         "fdr_loop_top": 0x60099218,
@@ -2254,6 +2386,172 @@ tramp_pad_audio_gate:
             "nav",
             "hook",
             "fw_set_led entry hook (0x6001E6B8): keep '<', '>', 'TEMPO', and 'EXIT' LEDs blinking continuously while Button Nav Mode is active.",
+        ),
+        # Phase 0.4a: Tone Partial Editor Mod Matrix 1..4 off-by-one + Matrix 3/4 duplicate PID fix
+        # Stock v1.82 mapped MATRIX 1->MM2(0x0883), MATRIX 2->MM3(0x088C), MATRIX 3->MM4(0x0895), MATRIX 4->MM4(0x0895).
+        (
+            "MODMTX-1-SRC",
+            0x602ED0D4,
+            4,
+            struct.pack("<I", 0x087A).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 1 SRC: fix stock off-by-one 0x0883 (MM2) -> 0x087A (MM1).",
+        ),
+        (
+            "MODMTX-1-TO",
+            0x602ED108,
+            4,
+            struct.pack("<I", 0x087B).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 1 TO: fix stock off-by-one 0x0884 (MM2) -> 0x087B (MM1).",
+        ),
+        (
+            "MODMTX-1-DEP",
+            0x602ED13C,
+            4,
+            struct.pack("<I", 0x087C).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 1 DEPTH: fix stock off-by-one 0x0885 (MM2) -> 0x087C (MM1).",
+        ),
+        (
+            "MODMTX-2-SRC",
+            0x602EDEA4,
+            4,
+            struct.pack("<I", 0x0883).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 2 SRC: fix stock off-by-one 0x088C (MM3) -> 0x0883 (MM2).",
+        ),
+        (
+            "MODMTX-2-TO",
+            0x602EDED8,
+            4,
+            struct.pack("<I", 0x0884).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 2 TO: fix stock off-by-one 0x088D (MM3) -> 0x0884 (MM2).",
+        ),
+        (
+            "MODMTX-2-DEP",
+            0x602EDF0C,
+            4,
+            struct.pack("<I", 0x0885).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 2 DEPTH: fix stock off-by-one 0x088E (MM3) -> 0x0885 (MM2).",
+        ),
+        (
+            "MODMTX-3-SRC",
+            0x602EEC74,
+            4,
+            struct.pack("<I", 0x088C).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 3 SRC: fix stock duplicate 0x0895 (MM4) -> 0x088C (MM3).",
+        ),
+        (
+            "MODMTX-3-TO",
+            0x602EECA8,
+            4,
+            struct.pack("<I", 0x088D).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 3 TO: fix stock duplicate 0x0896 (MM4) -> 0x088D (MM3).",
+        ),
+        (
+            "MODMTX-3-DEP",
+            0x602EECDC,
+            4,
+            struct.pack("<I", 0x088E).hex(),
+            "sysex",
+            "table",
+            "Tone Partial Editor MATRIX 3 DEPTH: fix stock duplicate 0x0897 (MM4) -> 0x088E (MM3).",
+        ),
+        # Phase 0.4b: Fix stock Roland SysEx TX 8-bit vs 7-bit address serialization bug (r6=1 -> r6=0)
+        (
+            "SYSEX-TX-7BIT-1",
+            0x60326FEE,
+            2,
+            bytes([0x00, 0x20]).hex(),
+            "sysex",
+            "hook",
+            "SysEx TX direct helper (ITCM 0x01014852): pass 7-bit address mode (r6=0) to 0x01014B74.",
+        ),
+        (
+            "SYSEX-TX-7BIT-2",
+            0x603270D6,
+            2,
+            bytes([0x00, 0x20]).hex(),
+            "sysex",
+            "hook",
+            "SysEx TX RQ1 reply builder (ITCM 0x0101493A): pass 7-bit address mode (r6=0) to 0x01014B74.",
+        ),
+        (
+            "SYSEX-TX-7BIT-3",
+            0x60327250,
+            2,
+            bytes([0x00, 0x20]).hex(),
+            "sysex",
+            "hook",
+            "SysEx TX queued sender (ITCM 0x01014AB4): pass 7-bit address mode (r6=0) to 0x01014B74.",
+        ),
+        # Phase 0.4c: Drum Pad Layer (DrumInst / PCMRInst) SysEx Read/Write (38..3F Tracks 1..8, 54..56 User Kits)
+        (
+            "SYSEX-DRUM-CODE",
+            sysex_code_va,
+            len(sysex_code_blob),
+            sysex_code_blob.hex(),
+            "sysex",
+            "code",
+            "DrumInst (PCMRInst) SysEx O(1) address synthesizer (Tracks 1..8 at 38..3F, User Kits at 54..56) in SDRAM0_FREE.",
+        ),
+        (
+            "SYSEX-DRUM-TRAMP",
+            sysex_tramp_va,
+            len(sysex_tramp_code),
+            sysex_tramp_code.hex(),
+            "sysex",
+            "code",
+            "Thumb-2 trampolines connecting ITCM ParamEngine lookup functions to DrumInst SysEx C handlers.",
+        ),
+        (
+            "SYSEX-DRUM-LKGRP",
+            0x60328020,
+            10,
+            itcm_jump_hex(0x01015884, sysex_tramp_syms["tramp_sysex_lookup_group"], 10),
+            "sysex",
+            "hook",
+            "ParamEngine::LookupGroup (ITCM 0x01015884): synthesize map_idx for DrumInst groups 0x0CE..0x0ED & 0x10F..0x112.",
+        ),
+        (
+            "SYSEX-DRUM-CLAMP",
+            0x6032807E,
+            10,
+            itcm_jump_hex(0x010158E2, sysex_tramp_syms["tramp_sysex_clamp_range"], 10),
+            "sysex",
+            "hook",
+            "ParamEngine::ClampRange (ITCM 0x010158E2): supply block size for synthetic DrumInst map_idx.",
+        ),
+        (
+            "SYSEX-DRUM-GADDR",
+            0x60328112,
+            10,
+            itcm_jump_hex(0x01015976, sysex_tramp_syms["tramp_sysex_get_addr"], 10),
+            "sysex",
+            "hook",
+            "ParamEngine::GetSysExAddr (ITCM 0x01015976): compute 28-bit SysEx base address for synthetic DrumInst map_idx.",
+        ),
+        (
+            "SYSEX-DRUM-LKADR",
+            0x603286B0,
+            12,
+            itcm_jump_hex(0x01015F14, sysex_tramp_syms["tramp_sysex_lookup_addr"], 12),
+            "sysex",
+            "hook",
+            "ParamEngine::LookupAddr (ITCM 0x01015F14): decode incoming DT1/RQ1 addresses in 38..3F & 54..56 to DrumInst blocks.",
         ),
     ]
 
