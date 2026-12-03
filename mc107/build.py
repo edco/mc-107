@@ -40,6 +40,7 @@ def build_core0_pat(sites_json: Path, app1_ref: bytes) -> bytes:
     b.add_fill(0x60FA_0000, 0, 0x0500)  # g_chop (.bss)
     b.add_fill(0x60FB_0000, 0, 0x0100)  # g_nav (.bss)
     b.add_fill(0x60FC_03FC, 0, 4)       # cur_track_var
+    b.add_fill(0x60FC_4000, 0, 0x0100)  # g_synth_entry (.bss)
 
     for s in manifest["sites"]:
         if s.get("status") != "implemented" or not s.get("patch"):
