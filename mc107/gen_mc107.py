@@ -1847,6 +1847,34 @@ tramp_pad_audio_gate:
             "code",
             "SYSTEM(MIDI) Track Ch edit All-Sound-Off check (0x6003D674): accept GPID 0xDB..0xE2 (Track Ch1..8) instead of 0xDB..0xDE.",
         ),
+        # Clip Copy 8-Track Unlock (Tracks 1..8 = 0..127 instead of Tracks 1..4 = 0..63)
+        (
+            "CLIP-COPY-MAX",
+            0x60069964,
+            2,
+            "7f21",
+            "ui",
+            "code",
+            "Clip Copy dial handler (0x60069964): widen max (track<<4)|clip index from 63 (0x3F, 4 tracks) to 127 (0x7F, 8 tracks).",
+        ),
+        (
+            "CLIP-COPY-DST",
+            0x6006996E,
+            2,
+            "8028",
+            "ui",
+            "code",
+            "Clip Copy dial handler (0x6006996E): widen destination clamp cmp r0, #0x40 -> cmp r0, #0x80 for Tracks 5..8.",
+        ),
+        (
+            "CLIP-COPY-SRC",
+            0x60069988,
+            2,
+            "8028",
+            "ui",
+            "code",
+            "Clip Copy dial handler (0x60069988): widen source clamp cmp r0, #0x40 -> cmp r0, #0x80 for Tracks 5..8.",
+        ),
         # USB Vendor Mode 20-Channel Audio Output (Interface 2 AltSetting 1) + 6-Channel Audio Input (Interface 1 AltSetting 1)
         (
             "USB-DESC-PID",
