@@ -1092,6 +1092,100 @@ tramp_sysex_lookup_addr:
         raw, _ = assemble_thumb(exec_va, body)
         return pad_nops(raw, length).hex()
 
+    # 3c. Drum Pad Bank / Octave Shifting (all 88 Zen-Core DrumInst slots 21..108 / A0..C8)
+    #     Placed at 0x60FC5000..0x60FC5FFF (leaves 0x60FC3400..0x60FC4FFF reserved for drum_sysex.c):
+    #       0x60FC5000..0x60FC50FF (256 B)   : DRUM-BANK-BSS (.bss, g_dbank)
+    #       0x60FC5100..0x60FC5EFF (3,584 B) : DRUM-BANK-CODE (compiled mc107/src/drum_bank.c)
+    #       0x60FC5F00..0x60FC5FFF (256 B)   : DRUM-BANK-TRAMPS (Thumb-2 trampolines)
+    dbank_ram_va, dbank_ram_max = 0x60FC5000, 0x0100
+    dbank_code_va, dbank_code_max = 0x60FC5100, 0x0E00
+    dbank_tramp_va, dbank_tramp_max = 0x60FC5F00, 0x0100
+    dbank_c_path = MC107_DIR / "src/drum_bank.c"
+    dbank_code_blob, dbank_syms = compile_single_cave_c(
+        dbank_c_path, dbank_code_va, dbank_code_max, dbank_ram_va, dbank_ram_max, ".drum_bank_state"
+    )
+    assert dbank_syms.get("g_dbank") == dbank_ram_va, (
+        f"g_dbank expected at 0x{dbank_ram_va:08X}, got {hex(dbank_syms.get('g_dbank') or 0)}"
+    )
+    for req_sym in (
+        "drum_bank_pad_to_note",
+        "drum_bank_handle_event",
+        "drum_bank_browser_lcd_hook",
+        "drum_bank_lcd_badge_hook",
+        "drum_bank_kitedit_hdr_hook",
+        "drum_bank_kitedit_item_hook",
+    ):
+        assert req_sym in dbank_syms, f"Missing symbol {req_sym} in drum_bank.c"
+    print(
+        f"[+] Drum Bank C module @0x{dbank_code_va:08X}: {len(dbank_code_blob)}/{dbank_code_max} B "
+        f"(pad2note=0x{dbank_syms['drum_bank_pad_to_note']:08X}, g_dbank=0x{dbank_ram_va:08X})"
+    )
+
+    dbank_tramp_ext = {
+        **dbank_syms,
+        "nav_dispatch_event": nav_syms["nav_dispatch_event"],
+    }
+    dbank_tramp_asm = """
+    .balign 2
+    .thumb_func
+    .global tramp_drum_dispatch
+tramp_drum_dispatch:
+    @ Hooked at 0x6001DE66 (replaces bl nav_dispatch_event):
+    @ Handle NOTE+'<'/'>' on Drum tracks first; forward everything else to nav_dispatch_event.
+    push    {r0, lr}
+    bl      drum_bank_handle_event
+    cbz     r0, 1f
+    pop     {r0, pc}
+1:
+    pop     {r0, lr}
+    b.w     nav_dispatch_event
+
+    .balign 2
+    .thumb_func
+    .global tramp_seq_toggle_note
+tramp_seq_toggle_note:
+    @ Hooked at 0x60036562 (replaces 4B ldrsb.w sl, [r1, r6]):
+    @ Re-establishes CPSR flags from cmp.w r5, #-1 (at 0x6003655E) before returning!
+    push    {r0, r1, r2, r3, ip, lr}
+    movs    r0, #0
+    mov     r1, r6
+    bl      drum_bank_pad_to_note
+    mov     sl, r0
+    cmp.w   r5, #-1
+    pop     {r0, r1, r2, r3, ip, pc}
+
+    .balign 2
+    .thumb_func
+    .global tramp_clear_pad_note
+tramp_clear_pad_note:
+    @ Hooked at 0x60037CA4 (replaces 4B: ldrb r0, [r6, r0]; movs r4, #0):
+    push    {r1, r2, r3, ip, lr}
+    mov     r1, r0
+    movs    r0, #0
+    bl      drum_bank_pad_to_note
+    movs    r4, #0
+    pop     {r1, r2, r3, ip, pc}
+
+    .balign 2
+    .thumb_func
+    .global tramp_mute_pad_note
+tramp_mute_pad_note:
+    @ Hooked at 0x60037CD8 (replaces 6B: ldrsb r4, [r6, r4]; mov.w r2, #-1):
+    push    {r0, r1, r3, ip, lr}
+    movs    r0, #0
+    mov     r1, r4
+    bl      drum_bank_pad_to_note
+    mov     r4, r0
+    mov.w   r2, #-1
+    pop     {r0, r1, r3, ip, pc}
+"""
+    dbank_tramp_raw, dbank_tramp_syms = assemble_thumb(dbank_tramp_va, dbank_tramp_asm, dbank_tramp_ext)
+    dbank_tramp_code = pad_nops(dbank_tramp_raw, (len(dbank_tramp_raw) + 3) & ~3)
+    assert len(dbank_tramp_code) <= dbank_tramp_max, (
+        f"DRUM-BANK-TRAMPS ({len(dbank_tramp_code)}B) exceeds {dbank_tramp_max}B"
+    )
+    print(f"[+] Drum Bank trampolines @0x{dbank_tramp_va:08X}: {len(dbank_tramp_raw)}/{dbank_tramp_max} B")
+
     all_ext = {
         **sdram_ext,
         **itcm_ext,
@@ -1101,6 +1195,8 @@ tramp_sysex_lookup_addr:
         **nav_tramp_syms,
         **sysex_syms,
         **sysex_tramp_syms,
+        **dbank_syms,
+        **dbank_tramp_syms,
         "target_exit": 0x6005B450,
         # Fall-through targets inside UpdateFaderRgbLeds for the banked loop sites.
         "fdr_loop_top": 0x60099218,
@@ -2401,10 +2497,10 @@ tramp_pad_audio_gate:
             "NAV-DISPATCH-HOOK",
             0x6001DE66,
             4,
-            asm_at(0x6001DE66, "bl nav_dispatch_event", 4),
+            asm_at(0x6001DE66, "bl tramp_drum_dispatch", 4),
             "nav",
             "hook",
-            "Central UI event dispatch hook (0x6001DE66): remap '<'/'>'->VALUE dial and TEMPO->ENTER while Button Nav Mode is active.",
+            "Central UI event dispatch hook (0x6001DE66): handle Drum Pad bank shift (NOTE+'<'/'>') then chain to nav_dispatch_event.",
         ),
         (
             "NAV-LED-HOOK",
@@ -2580,6 +2676,160 @@ tramp_pad_audio_gate:
             "sysex",
             "hook",
             "ParamEngine::LookupAddr (ITCM 0x01015F14): decode incoming DT1/RQ1 addresses in 38..3F & 54..56 to DrumInst blocks.",
+        ),
+        # Drum Pad Bank / Octave Shifting (all 88 Zen-Core DrumInst slots 21..108 / A0..C8)
+        (
+            "DRUM-BANK-CODE",
+            dbank_code_va,
+            len(dbank_code_blob),
+            dbank_code_blob.hex(),
+            "drum",
+            "code",
+            "Drum Pad Bank/Octave Shifting C module (STD + 6 chromatic banks B-1..B+5 covering MIDI 21..108, NOTE+'<'/'>' shortcut, LCD badge & KIT EDIT note labels).",
+        ),
+        (
+            "DRUM-BANK-TRAMPS",
+            dbank_tramp_va,
+            len(dbank_tramp_code),
+            dbank_tramp_code.hex(),
+            "drum",
+            "code",
+            "Thumb-2 trampolines for Drum Pad Bank dispatch chain, SEQ step toggle (CPSR-safe), CLEAR+PAD, and NOTE+PAD Mute.",
+        ),
+        (
+            "DRUM-BANK-PAD2NOTE",
+            0x6003744C,
+            4,
+            asm_at(0x6003744C, "b.w drum_bank_pad_to_note", 4),
+            "drum",
+            "hook",
+            "fw_pad_to_note (0x6003744C): redirect drum pad->MIDI note resolution to active per-track Drum bank.",
+        ),
+        (
+            "DRUM-BANK-SEQ-TOGGLE",
+            0x60036562,
+            4,
+            asm_at(0x60036562, "bl tramp_seq_toggle_note", 4),
+            "drum",
+            "hook",
+            "SEQ mode drum step toggle (0x60036562): replace direct 0x602277C0 table load with bank-aware drum_bank_pad_to_note.",
+        ),
+        (
+            "DRUM-BANK-CLEAR-PAD",
+            0x60037CA4,
+            4,
+            asm_at(0x60037CA4, "bl tramp_clear_pad_note", 4),
+            "drum",
+            "hook",
+            "CLEAR+PAD drum lane clear (0x60037CA4): replace direct 0x602277C0 table load with bank-aware drum_bank_pad_to_note.",
+        ),
+        (
+            "DRUM-BANK-MUTE-PAD",
+            0x60037CD8,
+            6,
+            asm_at(0x60037CD8, "bl tramp_mute_pad_note", 6),
+            "drum",
+            "hook",
+            "NOTE+PAD drum mute (0x60037CD8): replace direct 0x602277C0 table load with bank-aware drum_bank_pad_to_note.",
+        ),
+        (
+            "DRUM-BANK-GC1-IDX",
+            0x6004B95E,
+            4,
+            asm_at(0x6004B95E, "mov r0, r7\nadds r0, #21", 4),
+            "drum",
+            "code",
+            "Project Save/Import User Sample ID remap (0x6004B95E): index DrumInst slots directly (0..87) instead of active 16-pad bank.",
+        ),
+        (
+            "DRUM-BANK-GC1-LIM",
+            0x6004B9C2,
+            2,
+            asm_at(0x6004B9C2, "cmp r7, #88", 2),
+            "drum",
+            "code",
+            "Project Save/Import User Sample ID remap (0x6004B9C2): scan all 88 DrumInst slots instead of 16.",
+        ),
+        (
+            "DRUM-BANK-GC2-IDX",
+            0x6004C076,
+            4,
+            asm_at(0x6004C076, "add.w r0, r8, #21", 4),
+            "drum",
+            "code",
+            "Project Save used-sample bitmap (0x6004C076): index DrumInst slots directly (0..87) instead of active 16-pad bank.",
+        ),
+        (
+            "DRUM-BANK-GC2-LIM",
+            0x6004C0F0,
+            4,
+            asm_at(0x6004C0F0, "cmp.w r8, #88", 4),
+            "drum",
+            "code",
+            "Project Save used-sample bitmap (0x6004C0F0): scan all 88 DrumInst slots instead of 16.",
+        ),
+        (
+            "DRUM-BANK-GC3-IDX",
+            0x600877BA,
+            4,
+            asm_at(0x600877BA, "add.w r0, r8, #21", 4),
+            "drum",
+            "code",
+            "Sample Delete protection scanner (0x600877BA): index DrumInst slots directly (0..87) instead of active 16-pad bank.",
+        ),
+        (
+            "DRUM-BANK-GC3-LIM",
+            0x600877FE,
+            4,
+            asm_at(0x600877FE, "cmp.w r8, #88", 4),
+            "drum",
+            "code",
+            "Sample Delete protection scanner (0x600877FE): scan all 88 DrumInst slots instead of 16.",
+        ),
+        (
+            "DRUM-BANK-HOME-LCD",
+            0x6009E758,
+            4,
+            asm_at(0x6009E758, "bl drum_bank_lcd_badge_hook", 4),
+            "drum",
+            "hook",
+            "Home Screen top LCD line (0x6009E758): show compact bank badge (B-1, B+1..B+5) in cols 7..9 when Drum track is shifted.",
+        ),
+        (
+            "DRUM-BANK-PAD-LCD",
+            0x60047354,
+            4,
+            asm_at(0x60047354, "bl drum_bank_lcd_badge_hook", 4),
+            "drum",
+            "hook",
+            "Drum Pad/Note/Seq top LCD line (0x60047354): show compact bank badge (B-1, B+1..B+5) in cols 7..9 when shifted.",
+        ),
+        (
+            "DRUM-BANK-BROWSER-LCD",
+            0x6006A344,
+            4,
+            asm_at(0x6006A344, "bl drum_bank_browser_lcd_hook", 4),
+            "drum",
+            "hook",
+            "SHIFT+PAD Sound/Browser LCD Line 1 (0x6006A344): show 'BRWS B+2: PAD09' / 'EDIT B+2: PAD09' when Drum bank is shifted.",
+        ),
+        (
+            "DRUM-BANK-KIT-HDR",
+            0x60064FA2,
+            4,
+            asm_at(0x60064FA2, "bl drum_bank_kitedit_hdr_hook", 4),
+            "drum",
+            "hook",
+            "KIT EDIT MENU Line 1 (0x60064FA2): show 'KIT EDIT [B+2]:' when shifted (keeps menu at 18/19 items).",
+        ),
+        (
+            "DRUM-BANK-KIT-ITEM",
+            0x6006502E,
+            4,
+            asm_at(0x6006502E, "bl drum_bank_kitedit_item_hook", 4),
+            "drum",
+            "hook",
+            "KIT EDIT MENU Line 2 (0x6006502E): show resolved MIDI note name e.g. 'PAD 9   (C2)' on PAD 1..16 items.",
         ),
     ]
 
