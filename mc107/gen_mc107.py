@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 import tempfile
@@ -20,8 +21,11 @@ import capstone
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MC107_DIR = Path(__file__).resolve().parent
-MC101_IMAGE_PATH = REPO_ROOT / "vendor/mc101_sys_v182/extracts/RPG69_C0A/App1_Main_decrypted.bin"
-MANIFEST_PATH = REPO_ROOT / "mc-107/mc107/build/sites.json"
+RE_ROOT = Path(os.environ["MC101_RE_DIR"]) if "MC101_RE_DIR" in os.environ else (
+    REPO_ROOT / "mc-101-re" if (REPO_ROOT / "mc-101-re").exists() else REPO_ROOT
+)
+MC101_IMAGE_PATH = RE_ROOT / "vendor/mc101_sys_v182/extracts/RPG69_C0A/App1_Main_decrypted.bin"
+MANIFEST_PATH = MC107_DIR / "build/sites.json"
 
 BASE_VA = 0x60000000
 

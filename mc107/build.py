@@ -20,6 +20,7 @@ build.py — Build clean-room MC1P v2 patches (`mc107-0.pat`, `mc107-1.pat`) for
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -199,12 +200,17 @@ def build_core1_pat(sdram1_ref: bytes) -> bytes:
 
 
 def main() -> int:
-    app1_path = WORKSPACE_ROOT / "vendor/mc101_sys_v182/extracts/RPG69_C0A/App1_Main_decrypted.bin"
-    sdram1_path = WORKSPACE_ROOT / "vendor/mc101_sys_v182/extracts/RPG69_C1A/sdram1.bin"
+    re_root = Path(os.environ["MC101_RE_DIR"]) if "MC101_RE_DIR" in os.environ else (
+        WORKSPACE_ROOT / "mc-101-re" if (WORKSPACE_ROOT / "mc-101-re").exists() else WORKSPACE_ROOT
+    )
+    app1_path = re_root / "vendor/mc101_sys_v182/extracts/RPG69_C0A/App1_Main_decrypted.bin"
+    sdram1_path = re_root / "vendor/mc101_sys_v182/extracts/RPG69_C1A/sdram1.bin"
     sites_json = MC107_DIR / "build/sites.json"
     if not sites_json.exists():
         sites_json.parent.mkdir(parents=True, exist_ok=True)
-        seed = WORKSPACE_ROOT / "external/mc101-rex-8track/8-track/manifest/sites.json"
+        seed = WORKSPACE_ROOT / "mc101-rex-8track/8-track/manifest/sites.json"
+        if not seed.exists():
+            seed = WORKSPACE_ROOT / "external/mc101-rex-8track/8-track/manifest/sites.json"
         if not seed.exists():
             raise FileNotFoundError(f"Missing {sites_json} and seed {seed}")
         sites_json.write_bytes(seed.read_bytes())
