@@ -492,31 +492,25 @@ def build_drum_pad_edit_blob(base_va: int, max_size: int) -> tuple[bytes, int]:
 
 
 def build_pad_sound_menu_blob(base_va: int, max_size: int) -> tuple[bytes, int]:
-    """Build the 13-entry Drum Pad SOUND menu adding WMT1..4 WAVE loaders, WMT1..4 SMPL editors, and SMPL CHOP.
+    """Build the 11-entry Drum Pad SOUND menu: PRESET, PROJECT, WMT1..4 WAVE, WMT1..4 SMPL, PAD EDIT.
 
     Each entry is 12 bytes: (label_ptr, screen_id, mode_param).
-    For screen_id 0x4A (WAVE FILE):
-      mode_param = 0 -> stock full-pad reset + load into WMT1
-      mode_param = 1..4 -> non-destructive load into WMT1..WMT4 (preserving other layers)
-    For screen_id 0x5D (SAMPLE EDIT):
-      mode_param = 1..4 -> edit User Sample assigned to WMT1..WMT4
-    For screen_id 0x68 (SAMPLE CHOP):
-      mode_param = 0 -> open custom 16x2 LCD waveform & sample chop screen
+    - Dropped destructive stock WAVE FILE (mode 0); non-destructive WMT1..4 WAVE replaces it.
+    - Moved SMPL CHOP into KIT EDIT MENU (right before SETTING).
+    - Moved PAD EDIT after WMT4 SMPL so WMT1..4 WAVE and WMT1..4 SMPL stay grouped together.
     """
     entries_spec = [
         (0x602C3FA0, 0x48, 3),  # PRESET (stock)
         (0x602A8414, 0x4D, 2),  # PROJECT (stock)
-        (0x602C3F80, 0x4A, 0),  # WAVE FILE (stock WMT1 + pad init)
         ("WMT1 WAVE", 0x4A, 1),  # Non-destructive WMT1 WAV import
         ("WMT2 WAVE", 0x4A, 2),  # Non-destructive WMT2 WAV import
         ("WMT3 WAVE", 0x4A, 3),  # Non-destructive WMT3 WAV import
         ("WMT4 WAVE", 0x4A, 4),  # Non-destructive WMT4 WAV import
-        (0x602C3FA8, 0x34, 0),  # PAD EDIT (stock + Phase 1 11 sections)
         ("WMT1 SMPL", 0x5D, 1),  # Sample Edit for WMT1 user sample
         ("WMT2 SMPL", 0x5D, 2),  # Sample Edit for WMT2 user sample
         ("WMT3 SMPL", 0x5D, 3),  # Sample Edit for WMT3 user sample
         ("WMT4 SMPL", 0x5D, 4),  # Sample Edit for WMT4 user sample
-        ("SMPL CHOP", 0x68, 0),  # Sample Chop waveform & slicing screen (Screen 0x68)
+        (0x602C3FA8, 0x34, 0),  # PAD EDIT (4-knob Tone-Partial-Editor-style editor)
     ]
     num_entries = len(entries_spec)
     str_offset = num_entries * 12
@@ -534,6 +528,30 @@ def build_pad_sound_menu_blob(base_va: int, max_size: int) -> tuple[bytes, int]:
         blob += b"\x00" * (4 - (len(blob) % 4))
     assert len(blob) <= max_size, f"PAD-SND-MENU-TBL ({len(blob)}B) exceeds budget ({max_size}B)"
     return blob, num_entries
+
+
+def build_kit_edit_menu_blob(image: bytes, base_va: int, max_size: int) -> bytes:
+    """Build the 20-entry relocated KIT EDIT MENU inserting SMPL CHOP (0x68) right before SETTING.
+
+    Stock tables 0x6021E1BC (18 entries) and 0x6021E24C (19 entries with COMP) share
+    identical entries 0..17, so a single 20-entry table serves both (19 items without COMP,
+    20 items with COMP).
+    """
+    stock_off = 0x6021E24C - BASE_VA
+    entries_pad = [struct.unpack_from("<II", image, stock_off + i * 8) for i in range(16)]
+    entries_tail = [struct.unpack_from("<II", image, stock_off + i * 8) for i in range(16, 19)]
+    str_va = base_va + 20 * 8
+    tbl = bytearray()
+    for lbl_va, scr_id in entries_pad:
+        tbl.extend(struct.pack("<II", lbl_va, scr_id))
+    tbl.extend(struct.pack("<II", str_va, 0x68))  # [16] SMPL CHOP -> Screen 0x68
+    for lbl_va, scr_id in entries_tail:           # [17] SETTING, [18] MULTI FX, [19] COMP
+        tbl.extend(struct.pack("<II", lbl_va, scr_id))
+    blob = bytes(tbl) + b"SMPL CHOP\x00"
+    if len(blob) % 4:
+        blob += b"\x00" * (4 - (len(blob) % 4))
+    assert len(blob) <= max_size, f"KIT-EDIT-TBL ({len(blob)}B) exceeds budget ({max_size}B)"
+    return blob
 
 
 def build_smpl_edit_descs_blob(base_va: int, max_size: int) -> bytes:
@@ -1182,6 +1200,21 @@ tramp_mute_pad_note:
     mov     r4, r0
     mov.w   r2, #-1
     pop     {r0, r1, r3, ip, pc}
+
+    .balign 2
+    .thumb_func
+    .global tramp_pad_paste_hdr
+tramp_pad_paste_hdr:
+    @ Hooked at 0x60051A0A (replaces 4B ldrb.w ip, [r0, #0xa6]):
+    @ Stock Copy/Paste Pad only copies KitPad +0xA6 & +0xA8..+0xB3, omitting
+    @ +0xA0..+0xA5 (InstNum/InstType/InstBank). Copy +0xA0..+0xA5 too so pasting
+    @ onto empty/unassigned slots outside the 16-pad STD GM kit activates sound!
+    ldr.w   ip, [r0, #0xa0]
+    str.w   ip, [r1, #0xa0]
+    ldrh.w  ip, [r0, #0xa4]
+    strh.w  ip, [r1, #0xa4]
+    ldrb.w  ip, [r0, #0xa6]
+    bx      lr
 """
     dbank_tramp_raw, dbank_tramp_syms = assemble_thumb(dbank_tramp_va, dbank_tramp_asm, dbank_tramp_ext)
     dbank_tramp_code = pad_nops(dbank_tramp_raw, (len(dbank_tramp_raw) + 3) & ~3)
@@ -1189,6 +1222,163 @@ tramp_mute_pad_note:
         f"DRUM-BANK-TRAMPS ({len(dbank_tramp_code)}B) exceeds {dbank_tramp_max}B"
     )
     print(f"[+] Drum Bank trampolines @0x{dbank_tramp_va:08X}: {len(dbank_tramp_raw)}/{dbank_tramp_max} B")
+
+    # 3c. Drum Pad Editor UX (Tone-Partial-Editor-Style 4-Knob Page Editor) + KIT EDIT MENU (+SMPL CHOP)
+    #     Placed in SDRAM0_FREE 0x60FC_6000..0x60FC_7FFF (8 KiB, non-overlapping with drum_sysex & drum_bank):
+    #       0x60FC_6000..0x60FC_60FF (256 B)   : PEDIT-UX-BSS    (PadEditState g_pedit)
+    #       0x60FC_6100..0x60FC_7DFF (7,424 B) : PEDIT-UX-CODE   (mc107/src/pad_edit_ux.c)
+    #       0x60FC_7E00..0x60FC_7EFF (256 B)   : KIT-EDIT-TBL    (20-entry KIT EDIT MENU + SMPL CHOP)
+    #       0x60FC_7F00..0x60FC_7FFF (256 B)   : PEDIT-UX-TRAMPS (Thumb-2 hook trampolines)
+    pedit_ram_va, pedit_ram_max = 0x60FC6000, 0x0100
+    pedit_code_va, pedit_code_max = 0x60FC6100, 0x1D00
+    kit_edit_tbl_va, kit_edit_tbl_max = 0x60FC7E00, 0x0100
+    pedit_tramp_va, pedit_tramp_max = 0x60FC7F00, 0x0100
+    pedit_c_path = MC107_DIR / "src/pad_edit_ux.c"
+    pedit_code_blob, pedit_syms = compile_single_cave_c(
+        pedit_c_path, pedit_code_va, pedit_code_max, pedit_ram_va, pedit_ram_max, ".pedit_state"
+    )
+    assert pedit_syms.get("g_pedit") == pedit_ram_va, (
+        f"g_pedit expected at 0x{pedit_ram_va:08X}, got {hex(pedit_syms.get('g_pedit') or 0)}"
+    )
+    for req_sym in (
+        "pedit_on_create",
+        "pedit_on_exit",
+        "pedit_on_draw",
+        "pedit_on_dial",
+        "pedit_on_key_down",
+        "pedit_on_key_up",
+        "pedit_on_knob",
+    ):
+        assert req_sym in pedit_syms, f"Missing symbol {req_sym} in pad_edit_ux.c"
+    print(
+        f"[+] Pad Edit UX C module @0x{pedit_code_va:08X}: {len(pedit_code_blob)}/{pedit_code_max} B "
+        f"(g_pedit=0x{pedit_ram_va:08X})"
+    )
+
+    kit_edit_tbl_blob = build_kit_edit_menu_blob(image, kit_edit_tbl_va, kit_edit_tbl_max)
+    print(f"[+] KIT EDIT MENU blob @0x{kit_edit_tbl_va:08X}: {len(kit_edit_tbl_blob)}/{kit_edit_tbl_max} B (20 items)")
+
+    pedit_tramp_ext = {
+        **pedit_syms,
+        "tramp_nav_led_override": nav_tramp_syms["tramp_nav_led_override"],
+        "fw_scr34_exit_cont": 0x600A0332,
+        "fw_list_ondraw_cont": 0x6006D598,
+        "fw_scr34_onkey_cont": 0x6004E2B2,
+        "fw_scr_dispatch": 0x6001DEE0,
+    }
+    pedit_tramp_asm = f"""
+    .balign 2
+    .thumb_func
+    .global tramp_pedit_on_create
+tramp_pedit_on_create:
+    @ Hooked at 0x6004E15A (r4 = Screen 0x34 object, all fields initialized)
+    mov     r0, r4
+    b.w     pedit_on_create
+
+    .balign 2
+    .thumb_func
+    .global tramp_pedit_on_exit
+tramp_pedit_on_exit:
+    @ Hooked at 0x6004E042 (replaces tail b.w 0x600A0332)
+    push    {{r0, r1, r2, lr}}
+    bl      pedit_on_exit
+    pop     {{r0, r1, r2, lr}}
+    b.w     fw_scr34_exit_cont
+
+    .balign 2
+    .thumb_func
+    .global tramp_pedit_on_draw
+tramp_pedit_on_draw:
+    @ Hooked at 0x6006D594 (replaces 4B stmdb sp!, {{r4..fp, lr}})
+    push    {{r0, lr}}
+    bl      pedit_on_draw
+    cmp     r0, #0
+    pop     {{r0, lr}}
+    it      ne
+    bxne    lr
+    stmdb   sp!, {{r4, r5, r6, r7, r8, r9, sl, fp, lr}}
+    b.w     fw_list_ondraw_cont
+
+    .balign 2
+    .thumb_func
+    .global tramp_pedit_on_key
+tramp_pedit_on_key:
+    @ Hooked at 0x6004E2AE (replaces 4B push {{r4, r5, r6, lr}}; mov r5, r0)
+    push    {{r0, r1, r2, lr}}
+    bl      pedit_on_key_down
+    cmp     r0, #0
+    pop     {{r0, r1, r2, lr}}
+    itt     ne
+    movne   r0, #1
+    bxne    lr
+    push    {{r4, r5, r6, lr}}
+    mov     r5, r0
+    b.w     fw_scr34_onkey_cont
+
+    .balign 2
+    .thumb_func
+    .global tramp_pedit_btn_up
+tramp_pedit_btn_up:
+    @ Hooked at 0x6001D220 (replaces bl 0x6001DEE0; r0=-100, r1=UiEvent*)
+    push    {{r0, r1, r2, lr}}
+    ldrsh   r0, [r1, #2]
+    bl      pedit_on_key_up
+    cmp     r0, #0
+    pop     {{r0, r1, r2, lr}}
+    itt     ne
+    movne   r0, #1
+    bxne    lr
+    b.w     fw_scr_dispatch
+
+    .balign 2
+    .thumb_func
+    .global tramp_pedit_knob
+tramp_pedit_knob:
+    @ Hooked at 0x6001CE08 (replaces bl 0x6001DEE0; r0=scr_id, r1=UiEvent*)
+    push    {{r0, r1, r2, lr}}
+    mov     r0, r1
+    bl      pedit_on_knob
+    cmp     r0, #0
+    pop     {{r0, r1, r2, lr}}
+    itt     ne
+    movne   r0, #1
+    bxne    lr
+    b.w     fw_scr_dispatch
+
+    .balign 2
+    .thumb_func
+    .global tramp_pedit_led_override
+tramp_pedit_led_override:
+    @ Hooked at 0x6001E6B8 (chains into tramp_nav_led_override):
+    @ Keep LEDs 11..14 (SOUND..FX) locked to g_pedit.led_mask while PAD EDIT is active.
+    movw    r3, #0x{pedit_ram_va & 0xFFFF:04x}
+    movt    r3, #0x{(pedit_ram_va >> 16) & 0xFFFF:04x}
+    ldrb    ip, [r3, #0]        @ g_pedit.active
+    cmp.w   ip, #0
+    beq     1f
+    cmp     r0, #11             @ LED_SOUND
+    blt     1f
+    cmp     r0, #14             @ LED_FX
+    bgt     1f
+    ldrb    r3, [r3, #1]        @ g_pedit.led_mask
+    sub.w   ip, r0, #11
+    lsr.w   r3, r3, ip
+    movw    r2, #0xdcbc
+    movt    r2, #0x602c
+    tst.w   r3, #1
+    ite     ne
+    ldrne   r2, [r2, #0]        @ bright (0x602CDCBC, matches Tone Partial Editor)
+    ldreq   r2, [r2, #4]        @ dimmed (0x602CDCC0, matches Tone Partial Editor)
+    movs    r1, #1              @ mode = 1 (ON)
+1:
+    b.w     tramp_nav_led_override
+"""
+    pedit_tramp_raw, pedit_tramp_syms = assemble_thumb(pedit_tramp_va, pedit_tramp_asm, pedit_tramp_ext)
+    pedit_tramp_code = pad_nops(pedit_tramp_raw, (len(pedit_tramp_raw) + 3) & ~3)
+    assert len(pedit_tramp_code) <= pedit_tramp_max, (
+        f"PEDIT-UX-TRAMPS ({len(pedit_tramp_code)}B) exceeds {pedit_tramp_max}B"
+    )
+    print(f"[+] Pad Edit UX trampolines @0x{pedit_tramp_va:08X}: {len(pedit_tramp_raw)}/{pedit_tramp_max} B")
 
     all_ext = {
         **sdram_ext,
@@ -1201,7 +1391,10 @@ tramp_mute_pad_note:
         **sysex_tramp_syms,
         **dbank_syms,
         **dbank_tramp_syms,
+        **pedit_syms,
+        **pedit_tramp_syms,
         "target_exit": 0x6005B450,
+        "scr34_create_ret": 0x6004E166,
         # Fall-through targets inside UpdateFaderRgbLeds for the banked loop sites.
         "fdr_loop_top": 0x60099218,
         "fdr_led_id2_ret": 0x6009935C,
@@ -2229,7 +2422,7 @@ tramp_pad_audio_gate:
             pad_snd_menu_blob.hex(),
             "drum",
             "table",
-            "13-entry Drum Pad SOUND menu (relocated to CHOP-CAVE-0) adding WMT1..4 WAVE, WMT1..4 SMPL, and SMPL CHOP (Screen 0x68).",
+            "11-entry Drum Pad SOUND menu (PRESET, PROJECT, WMT1..4 WAVE, WMT1..4 SMPL, PAD EDIT; dropped stock WAVE FILE, moved SMPL CHOP to KIT EDIT MENU).",
         ),
         (
             "SMPL-EDIT-DESCS",
@@ -2253,10 +2446,10 @@ tramp_pad_audio_gate:
             "PAD-SND-HDR-SPLIT",
             0x6006A376,
             2,
-            "0728",
+            "0628",
             "drum",
             "code",
-            "Drum Pad SOUND menu header split: cmp r0, #3 -> #7 so PRESET/PROJECT/WAVE FILE/WMT1..4 WAVE show BROWSER and PAD EDIT/WMT1..4 SMPL/SMPL CHOP show EDIT.",
+            "Drum Pad SOUND menu header split: cmp r0, #3 -> #6 so PRESET/PROJECT/WMT1..4 WAVE show BROWSER and WMT1..4 SMPL/PAD EDIT show EDIT.",
         ),
         (
             "PAD-SND-MENU-PTR1",
@@ -2282,12 +2475,12 @@ tramp_pad_audio_gate:
             24,
             asm_at(
                 0x6006A46C,
-                "cmp.w ip, #1\nit eq\nmoveq r0, #5\ncmp.w ip, #2\nit eq\nmoveq r0, #2\ncmp.w ip, #3\nit eq\nmoveq r0, #13",
+                f"cmp.w ip, #1\nit eq\nmoveq r0, #5\ncmp.w ip, #2\nit eq\nmoveq r0, #2\ncmp.w ip, #3\nit eq\nmoveq r0, #{pad_snd_menu_cnt}",
                 24,
             ),
             "drum",
             "code",
-            "Drum Pad SOUND menu dial scroll bound: widen mode 3 (Drum Pad) item count from 5 to 13 while keeping Drum Kit = 5 and Looper = 2.",
+            "Drum Pad SOUND menu dial scroll bound: set mode 3 (Drum Pad) item count to 11 while keeping Drum Kit = 5 and Looper = 2.",
         ),
         (
             "PAD-SND-CNT-LEFT",
@@ -2295,12 +2488,12 @@ tramp_pad_audio_gate:
             24,
             asm_at(
                 0x6006A4FA,
-                "cmp.w ip, #1\nit eq\nmoveq r1, #5\ncmp.w ip, #2\nit eq\nmoveq r1, #2\ncmp.w ip, #3\nit eq\nmoveq r1, #13",
+                f"cmp.w ip, #1\nit eq\nmoveq r1, #5\ncmp.w ip, #2\nit eq\nmoveq r1, #2\ncmp.w ip, #3\nit eq\nmoveq r1, #{pad_snd_menu_cnt}",
                 24,
             ),
             "drum",
             "code",
-            "Drum Pad SOUND menu LEFT button bound: widen mode 3 (Drum Pad) item count from 5 to 13.",
+            "Drum Pad SOUND menu LEFT button bound: set mode 3 (Drum Pad) item count to 11.",
         ),
         (
             "PAD-SND-CNT-RIGHT",
@@ -2308,12 +2501,12 @@ tramp_pad_audio_gate:
             24,
             asm_at(
                 0x6006A546,
-                "cmp.w ip, #1\nit eq\nmoveq r1, #5\ncmp.w ip, #2\nit eq\nmoveq r1, #2\ncmp.w ip, #3\nit eq\nmoveq r1, #13",
+                f"cmp.w ip, #1\nit eq\nmoveq r1, #5\ncmp.w ip, #2\nit eq\nmoveq r1, #2\ncmp.w ip, #3\nit eq\nmoveq r1, #{pad_snd_menu_cnt}",
                 24,
             ),
             "drum",
             "code",
-            "Drum Pad SOUND menu RIGHT button bound: widen mode 3 (Drum Pad) item count from 5 to 13.",
+            "Drum Pad SOUND menu RIGHT button bound: set mode 3 (Drum Pad) item count to 11.",
         ),
         (
             "PAD-SND-CLR-HOOK",
@@ -2510,10 +2703,10 @@ tramp_pad_audio_gate:
             "NAV-LED-HOOK",
             0x6001E6B8,
             4,
-            asm_at(0x6001E6B8, "b.w tramp_nav_led_override", 4),
+            asm_at(0x6001E6B8, "b.w tramp_pedit_led_override", 4),
             "nav",
             "hook",
-            "fw_set_led entry hook (0x6001E6B8): keep '<', '>', 'TEMPO', and 'EXIT' LEDs blinking continuously while Button Nav Mode is active.",
+            "fw_set_led entry hook (0x6001E6B8): keep SOUND..FX LEDs locked to WMT mask while PAD EDIT is active, then chain into tramp_nav_led_override for Button Nav Mode blinking.",
         ),
         # Phase 0.4a: Tone Partial Editor Mod Matrix 1..4 off-by-one + Matrix 3/4 duplicate PID fix
         # Stock v1.82 mapped MATRIX 1->MM2(0x0883), MATRIX 2->MM3(0x088C), MATRIX 3->MM4(0x0895), MATRIX 4->MM4(0x0895).
@@ -2737,6 +2930,15 @@ tramp_pad_audio_gate:
             "NOTE+PAD drum mute (0x60037CD8): replace direct 0x602277C0 table load with bank-aware drum_bank_pad_to_note.",
         ),
         (
+            "DRUM-BANK-PAD-PASTE",
+            0x60051A0A,
+            4,
+            asm_at(0x60051A0A, "bl tramp_pad_paste_hdr", 4),
+            "drum",
+            "hook",
+            "Copy/Paste Pad (0x60051A0A): copy KitPad +0xA0..+0xA5 (InstNum/Type/Bank) so pasting onto empty slots outside STD GM kit produces sound.",
+        ),
+        (
             "DRUM-BANK-GC1-IDX",
             0x6004B95E,
             4,
@@ -2834,6 +3036,215 @@ tramp_pad_audio_gate:
             "drum",
             "hook",
             "KIT EDIT MENU Line 2 (0x6006502E): show resolved MIDI note name e.g. 'PAD 9   (C2)' on PAD 1..16 items.",
+        ),
+        # Drum Pad Editor UX (Tone-Partial-Editor-Style 4-Knob Page Editor) & KIT EDIT MENU (+SMPL CHOP)
+        (
+            "PEDIT-UX-CODE",
+            pedit_code_va,
+            len(pedit_code_blob),
+            pedit_code_blob.hex(),
+            "drum",
+            "code",
+            "Tone-Partial-Editor-style 36-page 4-knob Drum Pad Editor (C1-C4 knobs, hold SOUND..FX maximize + VALUE dial, SHIFT+btn WMT Edit Select, CLEAR+btn WMT Switch).",
+        ),
+        (
+            "KIT-EDIT-TBL",
+            kit_edit_tbl_va,
+            len(kit_edit_tbl_blob),
+            kit_edit_tbl_blob.hex(),
+            "drum",
+            "table",
+            "Relocated 20-entry KIT EDIT MENU table inserting SMPL CHOP (Screen 0x68) right before SETTING.",
+        ),
+        (
+            "PEDIT-UX-TRAMPS",
+            pedit_tramp_va,
+            len(pedit_tramp_code),
+            pedit_tramp_code.hex(),
+            "drum",
+            "code",
+            "Thumb-2 trampolines for Drum Pad Editor UX hooks (OnCreate/OnExit/OnDraw/OnKey/BtnUp/Knob/LED override).",
+        ),
+        (
+            "PEDIT-UX-CREATE",
+            0x6004E15A,
+            6,
+            asm_at(0x6004E15A, "bl tramp_pedit_on_create\nb.n scr34_create_ret", 6),
+            "drum",
+            "hook",
+            "Screen 0x34 OnCreate tail (0x6004E15A): initialize 4-knob Drum Pad Editor state & WMT 1..4 LEDs.",
+        ),
+        (
+            "PEDIT-UX-EXIT",
+            0x6004E042,
+            4,
+            asm_at(0x6004E042, "b.w tramp_pedit_on_exit", 4),
+            "drum",
+            "hook",
+            "Screen 0x34 OnExit tail (0x6004E042): deactivate 4-knob Drum Pad Editor and restore stock LEDs.",
+        ),
+        (
+            "PEDIT-UX-DRAW",
+            0x6006D594,
+            4,
+            asm_at(0x6006D594, "b.w tramp_pedit_on_draw", 4),
+            "drum",
+            "hook",
+            "ITEM_LIST_PRM::OnDraw (0x6006D594): render 4-knob page overview or maximized param view for Screen 0x34.",
+        ),
+        (
+            "PEDIT-UX-DIAL",
+            0x6004E1B6,
+            4,
+            asm_at(0x6004E1B6, "b.w pedit_on_dial", 4),
+            "drum",
+            "hook",
+            "Screen 0x34 OnDial (0x6004E1B6): scroll 36 pages (SHIFT +/-5) or step maximized param +/-1 (SHIFT +/-10).",
+        ),
+        (
+            "PEDIT-UX-KEY",
+            0x6004E2AE,
+            4,
+            asm_at(0x6004E2AE, "b.w tramp_pedit_on_key", 4),
+            "drum",
+            "hook",
+            "Screen 0x34 OnKey (0x6004E2AE): handle SOUND..FX maximize, SHIFT+btn WMT Edit Select, CLEAR+btn WMT Switch.",
+        ),
+        (
+            "PEDIT-UX-BTNUP",
+            0x6001D220,
+            4,
+            asm_at(0x6001D220, "bl tramp_pedit_btn_up", 4),
+            "drum",
+            "hook",
+            "Physical EV_BTN_UP screen dispatch (0x6001D220): release maximized SOUND..FX view / CLEAR LED preview and suppress global SOUND..FX release in Screen 0x34.",
+        ),
+        (
+            "PEDIT-UX-VBTNUP",
+            0x6001E022,
+            4,
+            asm_at(0x6001E022, "bl tramp_pedit_btn_up", 4),
+            "drum",
+            "hook",
+            "Virtual EV_BTN_UP screen dispatch (0x6001E022): catch virtual KEY_CLEAR (0x36) release to restore WMT 1..4 Edit Select LEDs in Screen 0x34.",
+        ),
+        (
+            "PEDIT-UX-KNOB",
+            0x6001CE08,
+            4,
+            asm_at(0x6001CE08, "bl tramp_pedit_knob", 4),
+            "drum",
+            "hook",
+            "EV_KNOB screen dispatch (0x6001CE08): route C1..C4 knobs directly to current PAD EDIT page slots with 2-line popup.",
+        ),
+        # Relocated KIT EDIT MENU (20 entries: PAD 1..16, SMPL CHOP, SETTING, MULTI FX, [COMP])
+        (
+            "KITEDIT-PTR-1",
+            0x60065040,
+            4,
+            struct.pack("<I", kit_edit_tbl_va).hex(),
+            "drum",
+            "table",
+            "KIT EDIT MENU draw literal (with COMP): repoint 0x6021E24C -> 0x60FC7E00.",
+        ),
+        (
+            "KITEDIT-PTR-2",
+            0x60065048,
+            4,
+            struct.pack("<I", kit_edit_tbl_va).hex(),
+            "drum",
+            "table",
+            "KIT EDIT MENU draw literal (no COMP): repoint 0x6021E1BC -> 0x60FC7E00.",
+        ),
+        (
+            "KITEDIT-PTR-3",
+            0x600652E0,
+            4,
+            struct.pack("<I", kit_edit_tbl_va).hex(),
+            "drum",
+            "table",
+            "KIT EDIT MENU Enter literal (with COMP): repoint 0x6021E24C -> 0x60FC7E00.",
+        ),
+        (
+            "KITEDIT-PTR-4",
+            0x600652E4,
+            4,
+            struct.pack("<I", kit_edit_tbl_va).hex(),
+            "drum",
+            "table",
+            "KIT EDIT MENU Enter literal (no COMP): repoint 0x6021E1BC -> 0x60FC7E00.",
+        ),
+        (
+            "KITEDIT-CNT-1A",
+            0x600650A4,
+            2,
+            "1420",
+            "drum",
+            "code",
+            "KIT EDIT MENU dial clamp (with COMP): 19 -> 20 items.",
+        ),
+        (
+            "KITEDIT-CNT-1B",
+            0x600650A8,
+            2,
+            "1320",
+            "drum",
+            "code",
+            "KIT EDIT MENU dial clamp (no COMP): 18 -> 19 items.",
+        ),
+        (
+            "KITEDIT-CNT-2A",
+            0x6006514E,
+            2,
+            "1420",
+            "drum",
+            "code",
+            "KIT EDIT MENU LEFT clamp (with COMP): 19 -> 20 items.",
+        ),
+        (
+            "KITEDIT-CNT-2B",
+            0x60065152,
+            2,
+            "1320",
+            "drum",
+            "code",
+            "KIT EDIT MENU LEFT clamp (no COMP): 18 -> 19 items.",
+        ),
+        (
+            "KITEDIT-CNT-3A",
+            0x600651AE,
+            2,
+            "1420",
+            "drum",
+            "code",
+            "KIT EDIT MENU RIGHT clamp (with COMP): 19 -> 20 items.",
+        ),
+        (
+            "KITEDIT-CNT-3B",
+            0x600651B2,
+            2,
+            "1320",
+            "drum",
+            "code",
+            "KIT EDIT MENU RIGHT clamp (no COMP): 18 -> 19 items.",
+        ),
+        (
+            "KITEDIT-CNT-4A",
+            0x600652A8,
+            2,
+            "1420",
+            "drum",
+            "code",
+            "KIT EDIT MENU Pad-tap clamp (with COMP): 19 -> 20 items.",
+        ),
+        (
+            "KITEDIT-CNT-4B",
+            0x600652AC,
+            2,
+            "1320",
+            "drum",
+            "code",
+            "KIT EDIT MENU Pad-tap clamp (no COMP): 18 -> 19 items.",
         ),
     ]
 
