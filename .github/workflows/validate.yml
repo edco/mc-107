@@ -1,0 +1,49 @@
+# Validate the distributable artifacts on every push and PR.
+#
+# Deliberately vendor-free: no Roland firmware bytes or decrypted images are
+# needed. This catches broken patch-generator commits (bad CRCs, overlapping
+# writes, stray addresses, docs/ vs patches/ drift) before they reach users.
+
+name: validate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pat-structure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate mc107-0.pat (Core 0 policy)
+        run: python3 sdk/validate_pat.py patches/mc107-0.pat --policy core0
+
+      - name: Validate mc107-1.pat (Core 1 policy)
+        run: python3 sdk/validate_pat.py patches/mc107-1.pat --policy core1
+
+      - name: docs/ and patches/ artifacts must be identical
+        run: |
+          for f in mc107-0.pat mc107-1.pat firmware.ini; do
+            cmp docs/"$f" patches/"$f"
+          done
+
+      - name: xorpatch header sanity (no stock bin required)
+        run: |
+          python3 - <<'EOF'
+          import struct
+          xp = open("docs/mc101-boot.xorpatch", "rb").read()
+          assert xp[:4] == b"MC1X", f"bad magic {xp[:4]!r}"
+          assert struct.unpack_from("<H", xp, 4)[0] == 2, "unsupported MC1X version"
+          boot_len = struct.unpack_from("<I", xp, 184)[0]
+          assert len(xp) == 188 + boot_len + 64, (
+              f"file size {len(xp)} != 188 + bootLen {boot_len} + 64"
+          )
+          footer = xp[-64:]
+          assert b"RPG69_C0A" in footer, "footer missing RPG69_C0A marker"
+          print(f"[OK] mc101-boot.xorpatch: bootLen={boot_len}, footer marker present")
+          EOF
